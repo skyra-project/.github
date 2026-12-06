@@ -14,7 +14,7 @@
 		"@sapphire/prettier-config": "^2.0.0"
 	},
 	"devDependencies": {
-		"prettier": "^3.10.1"
+		"prettier": "^3.10.2"
 	},
 	"resolutions": {
 		"ansi-regex": "^6.6.0",
