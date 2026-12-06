@@ -1,0 +1,158 @@
+name: publish
+
+on:
+  workflow_call:
+    inputs:
+      project-name:
+        description: The name of the project
+        required: true
+        type: string
+      node-version:
+        description: The version of Node.js to use (default `24`)
+        required: false
+        default: 24
+        type: number
+      operating-system:
+        description: The operating system to use (default `ubuntu-latest`)
+        required: false
+        default: ubuntu-latest
+        type: string
+      with-submodules:
+        description: Whether to include submodules when checking out the repository (default `false`)
+        required: false
+        default: 'false'
+        type: string
+      working-directory:
+        description: The working directory to run the commands in
+        required: false
+        default: .
+        type: string
+      skip-automatic-bump:
+        description: Whether to skip the automatic bumping of the package version
+        required: false
+        default: false
+        type: boolean
+      build:
+        description: Whether to run `yarn build` before publishing
+        required: false
+        default: false
+        type: boolean
+      pr-number:
+        description: The pull request to publish a prerelease for, tagged `pr-<number>`
+        required: false
+        type: string
+      ref:
+        description: The branch that is being deployed. Should be a branch on the given repository
+        required: false
+        default: main
+        type: string
+      prerelease:
+        description: Whether to publish a prerelease version, tagged `pr-<number>` with `pr-number` or `next` without it (default `false`)
+        required: false
+        default: false
+        type: boolean
+    secrets:
+      SKYRA_TOKEN:
+        description: The token to authenticate with the GitHub repository used to bypass `main` branch checks
+        required: true
+
+concurrency:
+  group: ${{ github.workflow }}|${{ github.head_ref || github.ref }}|${{ inputs.working-directory }}|${{ inputs.operating-system }}|${{ inputs.node-version }}
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    name: Publish ${{ inputs.project-name }}
+    runs-on: ${{ inputs.operating-system }}
+    if: github.repository_owner == 'skyra-project'
+    permissions:
+      id-token: write
+      contents: write
+    steps:
+      - name: Checkout Project
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.ref || 'main' }}
+          token: ${{ secrets.SKYRA_TOKEN }}
+          submodules: ${{ inputs.with-submodules }}
+      - name: Install dependencies
+        uses: sapphiredev/.github/actions/install-yarn-dependencies@main
+        with:
+          node-version: ${{ inputs.node-version }}
+          package-manager-cache: false
+      - name: Configure Git
+        run: |
+          git remote set-url origin "https://${GITHUB_TOKEN}:x-oauth-basic@github.com/${GITHUB_REPOSITORY}.git"
+          git config --local user.email "${GITHUB_EMAIL}"
+          git config --local user.name "${GITHUB_USER}"
+        env:
+          GITHUB_USER: github-actions[bot]
+          GITHUB_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build
+        if: inputs.build
+        run: yarn build
+      - name: Bump Versions and make release
+        id: bump
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          if [ -n "${PR_NUMBER}" ] && [[ ! "${PR_NUMBER}" =~ ^[0-9]+$ ]]; then
+            echo "pr-number must be a number (got ${PR_NUMBER})." >&2
+            exit 1
+          fi
+
+          case "${EVENT_NAME}" in
+            push)
+              if [ "${REF}" != "refs/heads/main" ]; then
+                echo "Push-triggered publishing is only supported from main (got ${REF})." >&2
+                exit 1
+              fi
+              PRERELEASE=true
+              TAG=next
+              ;;
+            pull_request)
+              if [ -z "${PR_NUMBER}" ]; then
+                echo "pr-number is required for pull request publishing." >&2
+                exit 1
+              fi
+              PRERELEASE=true
+              TAG="pr-${PR_NUMBER}"
+              ;;
+            workflow_dispatch)
+              if [ "${PRERELEASE}" = "true" ]; then
+                TAG=$([ -n "${PR_NUMBER}" ] && echo "pr-${PR_NUMBER}" || echo next)
+              else
+                TAG=latest
+              fi
+              ;;
+            *)
+              echo "Publishing is not supported for the ${EVENT_NAME} event." >&2
+              exit 1
+              ;;
+          esac
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          if [ "${PRERELEASE}" = "true" ]; then
+            yarn bump --preid "${TAG}.$(git rev-parse --verify --short HEAD)" --skip-changelog
+          elif [ "${SKIP_AUTOMATIC_BUMP}" = "true" ]; then
+            yarn bump --skip-automatic-bump
+          else
+            yarn bump
+          fi
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          PR_NUMBER: ${{ inputs.pr-number }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          SKIP_AUTOMATIC_BUMP: ${{ inputs.skip-automatic-bump }}
+      # Authenticates through npm's OIDC trusted publishing, which needs the calling workflow registered on npmjs.com
+      - name: Publish to NPM
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          yarn config set npmPublishRegistry "https://registry.yarnpkg.com"
+          yarn install --immutable
+          yarn npm publish --tag "${TAG}" --provenance
+        env:
+          TAG: ${{ steps.bump.outputs.tag }}
