@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       node-version:
-        description: The version of Node.js to use (default `20`)
+        description: The version of Node.js to use (default `24`)
         required: false
         default: 24
         type: number
@@ -38,7 +38,7 @@ on:
         default: false
         type: boolean
       pr-number:
-        description: Required when publishing from a pull request
+        description: The pull request to publish a prerelease for, tagged `pr-<number>`
         required: false
         type: string
       ref:
@@ -47,14 +47,11 @@ on:
         default: main
         type: string
       prerelease:
-        description: Whether to publish a prerelease version (default `false`)
+        description: Whether to publish a prerelease version, tagged `pr-<number>` with `pr-number` or `next` without it (default `false`)
         required: false
         default: false
         type: boolean
     secrets:
-      NODE_AUTH_TOKEN:
-        description: The token to authenticate with the NPM registry
-        required: false
       SKYRA_TOKEN:
         description: The token to authenticate with the GitHub repository used to bypass `main` branch checks
         required: true
@@ -100,23 +97,34 @@ jobs:
         id: bump
         working-directory: ${{ inputs.working-directory }}
         run: |
+          if [ -n "${PR_NUMBER}" ] && [[ ! "${PR_NUMBER}" =~ ^[0-9]+$ ]]; then
+            echo "pr-number must be a number (got ${PR_NUMBER})." >&2
+            exit 1
+          fi
+
           case "${EVENT_NAME}" in
             push)
               if [ "${REF}" != "refs/heads/main" ]; then
                 echo "Push-triggered publishing is only supported from main (got ${REF})." >&2
                 exit 1
               fi
+              PRERELEASE=true
               TAG=next
               ;;
-            workflow_dispatch)
-              TAG=latest
-              ;;
             pull_request)
-              if [[ ! "${PR_NUMBER}" =~ ^[0-9]+$ ]]; then
-                echo "A valid pr-number input is required for pull request publishing." >&2
+              if [ -z "${PR_NUMBER}" ]; then
+                echo "pr-number is required for pull request publishing." >&2
                 exit 1
               fi
+              PRERELEASE=true
               TAG="pr-${PR_NUMBER}"
+              ;;
+            workflow_dispatch)
+              if [ "${PRERELEASE}" = "true" ]; then
+                TAG=$([ -n "${PR_NUMBER}" ] && echo "pr-${PR_NUMBER}" || echo next)
+              else
+                TAG=latest
+              fi
               ;;
             *)
               echo "Publishing is not supported for the ${EVENT_NAME} event." >&2
@@ -125,9 +133,9 @@ jobs:
           esac
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
-          if [ "${{ inputs.prerelease }}" = "true" ] && [ -n "${{ inputs.pr-number }}" ]; then
+          if [ "${PRERELEASE}" = "true" ]; then
             yarn bump --preid "${TAG}.$(git rev-parse --verify --short HEAD)" --skip-changelog
-          elif [ "${{ inputs.skip-automatic-bump }}" = "true" ]; then
+          elif [ "${SKIP_AUTOMATIC_BUMP}" = "true" ]; then
             yarn bump --skip-automatic-bump
           else
             yarn bump
@@ -137,28 +145,14 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF: ${{ github.ref }}
           PR_NUMBER: ${{ inputs.pr-number }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          SKIP_AUTOMATIC_BUMP: ${{ inputs.skip-automatic-bump }}
+      # Authenticates through npm's OIDC trusted publishing, which needs the calling workflow registered on npmjs.com
       - name: Publish to NPM
         working-directory: ${{ inputs.working-directory }}
         run: |
-          TAG="${{ steps.bump.outputs.tag }}"
-
-          if [ -n "${NODE_AUTH_TOKEN}" ]; then
-            yarn config set npmAuthToken "${NODE_AUTH_TOKEN}"
-          fi
           yarn config set npmPublishRegistry "https://registry.yarnpkg.com"
-
-          # Detect whether the current Yarn version is eligible for publishing with provenance (v4.9.0 or later)
-          FLAG=$([ $(node -p "require('semver').gte('$(yarn --version)', '4.9.0')") = true ] && echo '--provenance' || echo '')
-
-          PUBLISH_ARGS=()
-          if [ -n "${TAG}" ] && [ "${TAG}" != 'pr-' ]; then
-            PUBLISH_ARGS+=(--tag "${TAG}")
-          fi
-          if [ -n "${FLAG}" ]; then
-            PUBLISH_ARGS+=("${FLAG}")
-          fi
-
           yarn install --immutable
-          yarn npm publish "${PUBLISH_ARGS[@]}"
+          yarn npm publish --tag "${TAG}" --provenance
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
+          TAG: ${{ steps.bump.outputs.tag }}
